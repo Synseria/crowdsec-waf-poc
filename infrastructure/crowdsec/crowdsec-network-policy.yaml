@@ -1,0 +1,190 @@
+# Le chart ne fournit pas de NetworkPolicy. Une policy par rôle (label `type`) : les Jobs hook du chart
+# (capi-register-job, cscli-lapi-register-job, relancés à chaque upgrade) restent hors sélection, sinon
+# un oubli de flux y ferait échouer chaque mise à jour de la release.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: crowdsec-lapi
+  namespace: crowdsec
+spec:
+  podSelector:
+    matchLabels:
+      k8s-app: crowdsec
+      type: lapi
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Agent et AppSec (mTLS) : alertes, heartbeat, et attente de la LAPI par leur initContainer.
+    - from:
+        - podSelector:
+            matchLabels:
+              k8s-app: crowdsec
+              type: agent
+        - podSelector:
+            matchLabels:
+              k8s-app: crowdsec
+              type: appsec
+      ports:
+        - {protocol: TCP, port: 8080}
+    # Bouncer du plugin Traefik (décisions en stream) : flux critique, sans lui le site public perd
+    # son filtrage CrowdSec.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: traefik-gateway
+      ports:
+        - {protocol: TCP, port: 8080}
+    # Scrape Prometheus (annotations prometheus.io).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus # à adapter : collecteur de métriques
+      ports:
+        - {protocol: TCP, port: 6060}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # CAPI et PAPI (api.crowdsec.net), listes de blocage, enrôlement console, hub au démarrage :
+    # tout en HTTPS vers Internet (IP privées exclues).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: crowdsec-agent
+  namespace: crowdsec
+spec:
+  podSelector:
+    matchLabels:
+      k8s-app: crowdsec
+      type: agent
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Scrape Prometheus (annotations prometheus.io). Les logs lus viennent d'un hostPath.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus # à adapter : collecteur de métriques
+      ports:
+        - {protocol: TCP, port: 6060}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # LAPI : envoi des alertes (mTLS).
+    - to:
+        - podSelector:
+            matchLabels:
+              k8s-app: crowdsec
+              type: lapi
+      ports:
+        - {protocol: TCP, port: 8080}
+    # Hub au démarrage (collections, parsers, base GeoIP) : le conteneur s'arrête s'il échoue.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: crowdsec-appsec
+  namespace: crowdsec
+spec:
+  podSelector:
+    matchLabels:
+      k8s-app: crowdsec
+      type: appsec
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Requêtes relayées par le plugin bouncer de Traefik (fail-closed : coupé = Internet refusé).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gateway
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: traefik-gateway
+      ports:
+        - {protocol: TCP, port: 7422}
+    # Scrape Prometheus (annotations prometheus.io).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus # à adapter : collecteur de métriques
+      ports:
+        - {protocol: TCP, port: 6060}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # LAPI : enregistrement et alertes (mTLS).
+    - to:
+        - podSelector:
+            matchLabels:
+              k8s-app: crowdsec
+              type: lapi
+      ports:
+        - {protocol: TCP, port: 8080}
+    # Hub au démarrage (règles AppSec et CRS) : le conteneur s'arrête s'il échoue.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - {protocol: TCP, port: 443}

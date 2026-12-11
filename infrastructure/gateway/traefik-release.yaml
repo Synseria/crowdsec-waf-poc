@@ -1,0 +1,244 @@
+# Traefik, point d'entrée unique : chaque requête d'Internet traverse géoblocage → bouncer CrowdSec (décisions de
+# la LAPI + WAF AppSec) avant d'atteindre une application. Bouncer en fail-closed : CrowdSec en panne, Internet
+# est refusé plutôt que laissé passer sans analyse.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: traefik
+  namespace: flux-system
+spec:
+  interval: 1h
+  targetNamespace: gateway
+  releaseName: traefik
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  chart:
+    spec:
+      chart: traefik
+      version: "43.2.0"
+      sourceRef:
+        kind: HelmRepository
+        name: traefik
+  values:
+    deployment:
+      # Deux pods : un plantage ou une expulsion n'interrompt pas le trafic.
+      replicas: 2
+      # Redémarrage quand le certificat client du bouncer est renouvelé (stakater Reloader).
+      annotations:
+        reloader.stakater.com/auto: "true"
+      podAnnotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+      # Traefik ne télécharge ses plugins qu'au démarrage et, en cas d'échec, les désactive tous sans réessayer :
+      # toutes les routes répondent 404. Au démarrage d'un nœud le réseau peut arriver après le pod ; on attend
+      # donc que le catalogue soit joignable.
+      initContainers:
+        - name: wait-plugins
+          image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+          command: [/bin/sh, -c]
+          args:
+            - until curl -so /dev/null --max-time 5 https://plugins.traefik.io/; do echo "catalogue injoignable"; sleep 3; done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+    priorityClassName: waf-critique
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 192Mi
+      limits:
+        memory: 1Gi
+    image:
+      registry: ghcr.io
+      repository: traefik/traefik
+      tag: v3.8.2@sha256:72627d0bb6cf903d5bf83bc5c7ed623172b1d1abc3dd750cc00fb8f6890fe531
+    providers:
+      kubernetesGateway:
+        enabled: true
+      kubernetesCRD:
+        allowCrossNamespace: true
+    service:
+      spec:
+        # IP réelle du client jusqu'à Traefik : sans elle, CrowdSec bannirait le nœud, pas l'attaquant.
+        externalTrafficPolicy: Local
+    api:
+      dashboard: false
+    experimental:
+      # Un plugin qui échoue au chargement désactive TOUS les plugins (CrowdSec compris) sans faire échouer
+      # l'upgrade : tester une montée de version dans un Traefik jetable avant de la merger.
+      plugins:
+        crowdsec-bouncer:
+          moduleName: github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+          # renovate: datasource=github-tags depName=maxlerebourg/crowdsec-bouncer-traefik-plugin
+          version: v1.8.4
+        geoblock:
+          moduleName: github.com/PascalMinder/geoblock
+          # renovate: datasource=github-tags depName=PascalMinder/geoblock
+          version: v0.3.9
+    # Certificat client du bouncer et CA de CrowdSec, recopiés dans ce namespace par reflector.
+    volumes:
+      - name: crowdsec-bouncer-tls
+        mountPath: /etc/ssl/crowdsec-certs
+        type: secret
+    gateway:
+      enabled: true
+      annotations:
+        cert-manager.io/cluster-issuer: "${PUBLIC_ISSUER}"
+      listeners:
+        web:
+          port: 8000
+          protocol: HTTP
+          namespacePolicy:
+            from: All
+        websecure:
+          port: 8443
+          protocol: HTTPS
+          namespacePolicy:
+            from: All
+          hostname: "*.${DOMAIN}"
+          mode: Terminate
+          certificateRefs:
+            - name: public-wildcard-tls
+    ports:
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+      # Pas de forwardedHeaders : aucun proxy devant Traefik, qui efface donc les X-Forwarded-* de tout client.
+      # Derrière un load balancer qui ajoute X-Forwarded-For, déclarer ses IP ici (trustedIPs), sinon toutes les
+      # requêtes viennent de lui et CrowdSec le bannit.
+      websecure:
+        http:
+          # Chaîne appliquée à toutes les routes HTTPS. Géoblocage avant CrowdSec : le WAF n'analyse que le trafic
+          # qui pourrait passer.
+          middlewares:
+            - gateway-security-headers@kubernetescrd
+            - gateway-geoblock@kubernetescrd
+            - gateway-crowdsec-bouncer@kubernetescrd
+    # Journal d'accès JSON sur stdout : lu par l'agent CrowdSec (acquisition) pour les scénarios comportementaux.
+    log:
+      format: json
+      level: INFO
+    accessLog:
+      enabled: true
+      format: json
+      fields:
+        defaultMode: keep
+        headers:
+          defaultMode: drop
+          names:
+            User-Agent: keep
+            Referer: keep
+            X-IPCountry: keep
+            Authorization: redact
+            Cookie: redact
+            Set-Cookie: redact
+    metrics:
+      prometheus:
+        addEntryPointsLabels: true
+        addRoutersLabels: true
+        addServicesLabels: true
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+      runAsGroup: 1001
+      fsGroup: 1001
+    securityContext:
+      capabilities:
+        drop: [ALL]
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+    extraObjects:
+      - apiVersion: traefik.io/v1alpha1
+        kind: Middleware
+        metadata:
+          name: security-headers
+        spec:
+          headers:
+            stsSeconds: 31536000
+            stsIncludeSubdomains: true
+            forceSTSHeader: true
+            contentTypeNosniff: true
+            referrerPolicy: "strict-origin-when-cross-origin"
+            customResponseHeaders:
+              X-Powered-By: ""
+              server: ""
+      - apiVersion: traefik.io/v1alpha1
+        kind: Middleware
+        metadata:
+          name: crowdsec-bouncer
+        spec:
+          plugin:
+            crowdsec-bouncer:
+              enabled: true
+              logLevel: ERROR
+              # Décisions de la LAPI tirées en flux toutes les 30 s et gardées en mémoire : aucun aller-retour
+              # vers la LAPI par requête. Authentification par certificat client (mTLS).
+              crowdsecMode: stream
+              updateIntervalSeconds: 30
+              crowdsecLapiScheme: https
+              crowdsecLapiHost: crowdsec-service.crowdsec.svc.cluster.local:8080
+              crowdsecLapiTLSCertificateAuthorityFile: /etc/ssl/crowdsec-certs/ca.crt
+              crowdsecLapiTLSCertificateBouncerFile: /etc/ssl/crowdsec-certs/tls.crt
+              crowdsecLapiTLSCertificateBouncerKeyFile: /etc/ssl/crowdsec-certs/tls.key
+              # WAF : chaque requête (en-têtes et corps) est soumise à l'AppSec avant d'atteindre l'app.
+              crowdsecAppsecEnabled: true
+              crowdsecAppsecScheme: https
+              crowdsecAppsecHost: crowdsec-appsec-service.crowdsec.svc.cluster.local:7422
+              crowdsecAppsecTLSCertificateAuthorityFile: /etc/ssl/crowdsec-certs/ca.crt
+              crowdsecAppsecPath: "/"
+              crowdsecAppsecInsecureSkipVerify: false
+              # Fail-closed : AppSec en erreur ou injoignable = requête refusée, pas laissée passer sans analyse.
+              crowdsecAppsecFailureBlock: true
+              crowdsecAppsecUnreachableBlock: true
+              crowdsecAppsecKey: "${BOUNCER_APPSEC_KEY}"
+              # Un code par cause, pour compter et alerter sans ambiguïté : IP bannie par la LAPI 418, blocage WAF
+              # 406 (user_blocked_http_code de local/crs-inband, renvoyé par l'AppSec), géoblocage 451.
+              remediationStatusCode: 418
+              # Réseau de confiance : ni décision ni WAF (les tests depuis le bureau ne bannissent pas).
+              clientTrustedIPs:
+                - "${TRUSTED_CIDR}"
+      # Facultatif : retirer ce middleware et sa ligne dans la chaîne websecure pour se passer du géoblocage.
+      # Le plugin interroge une API externe (geojs.io) pour chaque IP inconnue : IP des visiteurs envoyées à un
+      # tiers, à valider avec le DPO, ou remplacer par une base GeoIP locale.
+      - apiVersion: traefik.io/v1alpha1
+        kind: Middleware
+        metadata:
+          name: geoblock
+        spec:
+          plugin:
+            geoblock:
+              silentStartUp: false
+              allowLocalRequests: true
+              logLocalRequests: false
+              logAllowedRequests: false
+              logApiRequests: false
+              api: "https://get.geojs.io/v1/ip/country/{ip}"
+              apiTimeoutMs: 750
+              cacheSize: 1000
+              forceMonthlyUpdate: true
+              allowUnknownCountries: false
+              unknownCountryApiResponse: "unknown"
+              addCountryHeader: true
+              blackListMode: false
+              httpStatusCodeDeniedRequest: 451
+              countries:
+                - FR
+              # Motifs sur hôte + chemin : partenaires ou services cloud qui appellent depuis l'étranger. L'app
+              # authentifie elle-même ces chemins ; CrowdSec les garde toujours.
+              excludedPathPatterns:
+                - "^api\\.${DOMAIN}/v1/webhooks/partenaire$"

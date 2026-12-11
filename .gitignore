@@ -1,0 +1,4 @@
+.DS_Store
+# Clés age et secrets déchiffrés : jamais dans Git.
+*.agekey
+*.dec.yaml

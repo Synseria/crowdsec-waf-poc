@@ -1,0 +1,16 @@
+# Exceptions WAF du backend de l'app mobile (mobile.${DOMAIN}) : hooks seuls, jamais de réglage global.
+# Exemple 3 — exception en bande seulement, pour continuer à mesurer : la passe hors bande garde tout le CRS.
+name: local/app-mobile
+pre_eval:
+  # Webhooks de l'app : charge chiffrée en base64, prise pour du PHP, de l'exécution de commande ou du SQL. Seules
+  # ces familles sont retirées, par étiquette ; le reste du CRS s'applique. Hors bande, rien n'est retiré : une
+  # règle qui y compte plus de déclenchements qu'en bande se déclenche sur un chemin exempté.
+  - filter: IsInBand && req.Host == "mobile.${DOMAIN}" && req.URL.Path startsWith "/api/webhook/"
+    apply:
+      - RemoveInBandRuleByTag("attack-injection-php")
+      - RemoveInBandRuleByTag("attack-rce")
+      - RemoveInBandRuleByTag("attack-sqli")
+  # Méthodes REST de l'API de l'app.
+  - filter: req.Host == "mobile.${DOMAIN}" && req.Method in ["PUT", "PATCH", "DELETE"]
+    apply:
+      - "IsInBand ? RemoveInBandRuleByID(911100) : RemoveOutBandRuleByID(911100)"

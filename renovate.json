@@ -1,0 +1,19 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:best-practices"],
+  "flux": {
+    "managerFilePatterns": ["/(^|/)(apps|infrastructure|clusters)/.+\\.ya?ml$/"]
+  },
+  "kubernetes": {
+    "managerFilePatterns": ["/(^|/)(apps|infrastructure)/.+\\.ya?ml$/"]
+  },
+  "customManagers": [
+    {
+      "description": "Version hors image, annotée « # renovate: datasource=… depName=… » sur la ligne au-dessus ; « v1.2.3@<sha> » épingle aussi le commit (CRS, plugins Traefik)",
+      "customType": "regex",
+      "managerFilePatterns": ["/(^|/)(apps|infrastructure)/.+\\.ya?ml$/"],
+      "matchStrings": ["# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: extractVersion=(?<extractVersion>\\S+))?\\n\\s*[\\w.-]+: [\"']?(?<currentValue>[^\"'@\\s]+)(?:@(?<currentDigest>[0-9a-f]{40}))?[\"']?"]
+    }
+  ],
+  "minimumReleaseAge": "3 days"
+}

@@ -1,0 +1,17 @@
+# Valeurs non secrètes substituées par Flux (postBuild.substituteFrom) dans les manifests : ${DOMAIN}, ${TZ}…
+# À adapter : toutes les valeurs ci-dessous sont des exemples.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-config
+  namespace: flux-system
+data:
+  DOMAIN: example.com
+  TZ: Europe/Paris
+  # Réseau interne dont les clients ne passent ni par le bouncer ni par le WAF (bureaux, VPN). Plage de
+  # documentation (RFC 5737) : la remplacer, ou retirer clientTrustedIPs pour tout filtrer.
+  TRUSTED_CIDR: 192.0.2.0/24
+  # Nom de l'instance dans la console CrowdSec (facultatif).
+  CROWDSEC_INSTANCE: poc-waf
+  # ClusterIssuer cert-manager du certificat public (wildcard *.DOMAIN, défi DNS-01).
+  PUBLIC_ISSUER: letsencrypt-production

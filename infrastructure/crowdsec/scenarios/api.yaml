@@ -1,0 +1,19 @@
+# Scénario CrowdSec de l'API métier (api.${DOMAIN}), lu par l'agent dans les journaux d'accès Traefik.
+# Force brute sur la connexion : les scénarios du hub visent surtout les 401 génériques, pas le chemin de login
+# d'une API. Seau de 10 qui se vide d'un échec toutes les 30 s.
+type: leaky
+name: local/api-bf
+description: "Échecs de connexion à l'API"
+filter: >-
+  evt.Meta.service == 'http' && evt.Meta.target_fqdn == 'api.${DOMAIN}'
+  && evt.Meta.http_path matches '^/v1/auth/login'
+  && evt.Meta.http_status in ['401', '403']
+groupby: evt.Meta.source_ip
+capacity: 10
+leakspeed: 30s
+blackhole: 1m
+labels:
+  service: api
+  behavior: "http:bruteforce"
+  label: "Force brute sur l'API"
+  remediation: true

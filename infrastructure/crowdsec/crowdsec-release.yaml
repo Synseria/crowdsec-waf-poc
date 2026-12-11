@@ -1,0 +1,316 @@
+# CrowdSec complet : LAPI (décisions), agent (lit les journaux Traefik, scénarios comportementaux) et AppSec
+# (WAF Coraza interrogé par le bouncer de Traefik à chaque requête). Les noms « local/… » sont nos propres
+# objets CrowdSec, par opposition à ceux du hub (« crowdsecurity/… »).
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: crowdsec
+  namespace: flux-system
+spec:
+  interval: 1h
+  targetNamespace: crowdsec
+  releaseName: crowdsec
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  chart:
+    spec:
+      chart: crowdsec
+      version: "0.24.3"
+      sourceRef:
+        kind: HelmRepository
+        name: crowdsec
+  # Le chart n'expose pas d'annotations de workload : on les injecte pour que Reloader redémarre
+  # lapi/agent/appsec quand leurs certificats sont renouvelés ou que waf/ et scenarios/ changent.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+            patch: |-
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ignored-by-target
+                annotations:
+                  reloader.stakater.com/auto: "true"
+          - target:
+              kind: DaemonSet
+            patch: |-
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ignored-by-target
+                annotations:
+                  reloader.stakater.com/auto: "true"
+  values:
+    container_runtime: containerd
+    config:
+      # Remplace le défaut du chart : son bloc auto_registration est repris. « $$ » : Flux substitue les
+      # ${…} du manifeste ; doublé, le dollar arrive tel quel au conteneur, qui lit sa propre variable.
+      config.yaml.local: |
+        api:
+          server:
+            auto_registration:
+              enabled: true
+              token: "$${REGISTRATION_TOKEN}"
+              allowed_ranges:
+                - "127.0.0.1/32"
+                - "192.168.0.0/16"
+                - "10.0.0.0/8"
+                - "172.16.0.0/12"
+        db_config:
+          use_wal: true # SQLite sur volume local : sans WAL, verrous et avertissements
+          flush:
+            # Chaque pod Traefik (IP neuve) s'enregistre comme bouncer TLS : sans purge, ils s'accumulent.
+            bouncers_autodelete:
+              cert: 24h
+            agents_autodelete:
+              cert: 24h
+      # Scénarios communs à toutes les apps ; ceux d'une app vivent dans scenarios/<app>.yaml (montés sur l'agent).
+      scenarios:
+        # Chemins qu'aucune app ne sert et que seuls les scanners visent : ban dès la première requête, quel que
+        # soit le statut renvoyé (type trigger, pas de seau). Liste à confronter à vos journaux d'accès avant
+        # adoption : aucune réponse 2xx sur ces chemins depuis un mois. Le réseau de confiance échappe à CrowdSec.
+        chemins-pieges.yaml: |
+          type: trigger
+          name: local/chemins-pieges
+          description: "Requête sur un chemin piège"
+          filter: >-
+            evt.Meta.service == 'http'
+            && evt.Meta.http_path matches '(?i)^/([.](env|git/|aws/|ssh/|svn/|hg/|htpasswd)|wp-(login[.]php|admin|config|includes/)|xmlrpc[.]php|phpmyadmin|vendor/phpunit/|boaform/|hnap1)'
+          groupby: evt.Meta.source_ip
+          blackhole: 1m
+          labels:
+            service: http
+            behavior: "http:scan"
+            label: "Chemin piège"
+            remediation: true
+      # Bans durs et récidive : 4 h, puis 8, 16… plafonné à 256 h. Le compte porte sur les décisions encore en
+      # base (purgées après 7 j par le flush).
+      profiles.yaml: |
+        name: default_ip_remediation
+        filters:
+          - Alert.Remediation == true && Alert.GetScope() == "Ip"
+        decisions:
+          - type: ban
+        duration_expr: Sprintf('%dh', 4 * int(2 ** min(GetDecisionsCount(Alert.GetValue()), 6)))
+        on_success: break
+        ---
+        name: default_range_remediation
+        filters:
+          - Alert.Remediation == true && Alert.GetScope() == "Range"
+        decisions:
+          - type: ban
+        duration_expr: Sprintf('%dh', 4 * int(2 ** min(GetDecisionsCount(Alert.GetValue()), 6)))
+        on_success: break
+    image:
+      repository: ghcr.io/crowdsecurity/crowdsec
+      tag: "v1.8.3@sha256:37c8e8120838a18e1e27e1cd175764018143121972f3934ae801129fcc3c3c42"
+    podAnnotations:
+      prometheus.io/scrape: 'true'
+      prometheus.io/port: '6060'
+    # mTLS partout : certificats émis par cert-manager (CA du chart). reflector recopie le certificat client
+    # du bouncer et la CA dans le namespace de Traefik.
+    tls:
+      enabled: true
+      agent:
+        tlsClientAuth: true
+        reflector:
+          namespaces: ["gateway"]
+      appsec:
+        tlsClientAuth: true
+        reflector:
+          namespaces: ["gateway"]
+      bouncer:
+        reflector:
+          namespaces: ["gateway"]
+    agent:
+      enabled: true
+      # Polling : kubelet fait tourner les journaux derrière les liens de /var/log/containers, et inotify
+      # reste alors sur l'ancien fichier : plus aucune ligne lue, sans erreur.
+      acquisition:
+        - namespace: gateway
+          podName: traefik-*
+          program: traefik
+          poll_without_inotify: true
+      # Scénarios par app (scenarios/<app>.yaml) : CrowdSec lit les scénarios locaux des sous-dossiers et ignore
+      # les dossiers cachés du montage de ConfigMap (..data).
+      extraVolumes:
+        - name: scenarios-apps
+          configMap:
+            name: crowdsec-scenarios-apps
+      extraVolumeMounts:
+        - name: scenarios-apps
+          mountPath: /etc/crowdsec/scenarios/local-apps
+          readOnly: true
+      env:
+        - name: PARSERS
+          value: "crowdsecurity/cri-logs crowdsecurity/geoip-enrich"
+        - name: COLLECTIONS
+          value: "crowdsecurity/traefik"
+        - name: TZ
+          value: ${TZ}
+    lapi:
+      enabled: true
+      priorityClassName: waf-critique
+      storeCAPICredentialsInSecret: true
+      storeLAPICscliCredentialsInSecret: true
+      persistentVolume:
+        config:
+          enabled: false
+        # Base jetable : décisions locales, inscriptions refaites au démarrage. Mettre la classe de stockage
+        # du cluster.
+        data:
+          enabled: true
+          storageClassName: "local-path"
+      env:
+        # L'AppSec s'authentifie en mTLS avec l'OU appsec-ou : la LAPI doit l'accepter en plus de l'agent.
+        - name: AGENTS_ALLOWED_OU
+          value: "agent-ou,appsec-ou"
+        # Clé du bouncer Traefik auprès de l'AppSec, inscrite dans la LAPI au démarrage. Une seule source :
+        # cluster-secret, substitué ici et dans le middleware du bouncer. La valeur finit en clair dans les objets
+        # HelmRelease et Middleware du cluster : leur lecture doit être réservée aux admins (RBAC).
+        - name: BOUNCER_KEY_traefik
+          value: "${BOUNCER_APPSEC_KEY}"
+        # Console CrowdSec (app.crowdsec.net), facultative : sans console, retirer ces quatre variables et
+        # crowdsec-secret.enc.yaml.
+        - name: ENROLL_KEY
+          valueFrom:
+            secretKeyRef:
+              name: crowdsec-credentials
+              key: enroll-key
+        - name: ENROLL_INSTANCE_NAME
+          value: "${CROWDSEC_INSTANCE}"
+        - name: ENROLL_TAGS
+          value: "k8s flux waf"
+        - name: TZ
+          value: ${TZ}
+    appsec:
+      enabled: true
+      priorityClassName: waf-critique
+      # Traefik refuse le trafic d'Internet quand l'AppSec ne répond pas : le nouveau pod doit être prêt avant
+      # l'arrêt de l'ancien (Reloader, mise à jour), sinon chaque redémarrage coupe.
+      strategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxSurge: 1
+          maxUnavailable: 0
+      # CRS officiel de l'OWASP, à la place de celui du hub (figé en 4.0.0-rc1) : archive du commit du tag,
+      # téléchargée au démarrage ; le commit garantit le contenu, Renovate monte tag et commit ensemble.
+      # CrowdSec lit les .data (@pmFromFile) à la racine du dossier de données ; les .conf sont rangés à part.
+      # Le script n'emploie que des $var sans accolades : Flux ne substitue que les ${…}.
+      extraInitContainers:
+        - name: crs
+          image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+          env:
+            - name: CRS_REF
+              # renovate: datasource=github-tags depName=coreruleset/coreruleset
+              value: "v4.31.0@af4996c059bb1bdfc269f685b5c816d33027f242"
+          command: [/bin/sh, -c]
+          args:
+            - |
+              set -eu
+              sha=$(echo "$CRS_REF" | cut -d@ -f2)
+              mkdir -p /data/crs-local
+              curl -fsSL --retry 10 --retry-all-errors "https://codeload.github.com/coreruleset/coreruleset/tar.gz/$sha" \
+                | tar -xz -C /data/crs-local --strip-components=1 "coreruleset-$sha/rules" "coreruleset-$sha/crs-setup.conf.example"
+              mv /data/crs-local/crs-setup.conf.example /data/crs-local/crs-setup.conf
+              mv /data/crs-local/rules/*.data /data/
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      extraVolumes:
+        - name: data
+          emptyDir: {}
+        - name: waf-apps
+          configMap:
+            name: crowdsec-waf-apps
+      extraVolumeMounts:
+        - name: data
+          mountPath: /var/lib/crowdsec/data
+        # Exceptions par app (waf/<app>.yaml) : CrowdSec lit les configs locales des sous-dossiers et ignore les
+        # dossiers cachés du montage de ConfigMap (..data).
+        - name: waf-apps
+          mountPath: /etc/crowdsec/appsec-configs/local-apps
+          readOnly: true
+      rules:
+        # Paranoïa 3 (qui inclut 1 et 2) de la passe hors bande, qui mesure sans bloquer : chargée avant local/crs
+        # (ordre d'outofband_rules), dont le crs-setup ne remplit que les variables encore vides. Le moteur en
+        # bande, chargé sans ce fichier, reste en paranoïa 1.
+        local-crs-setup-pl3.yaml: |
+          name: local/crs-setup-pl3
+          seclang_rules:
+            - SecAction "id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level=3"
+            - SecAction "id:900001,phase:1,pass,t:none,nolog,setvar:tx.detection_paranoia_level=3"
+        # Profondeur du JSON, en mesure hors bande : un corps imbriqué au-delà de 32 niveaux est la forme des
+        # attaques qui visent un parseur. Un corps que Coraza ne sait pas lire n'est pas inspecté du tout
+        # (CrowdSec journalise « Failed to process request body » et laisse passer, sans évaluer de règle sur
+        # REQBODY_ERROR) : la mesure se lit dans ces journaux, pas dans cs_appsec_rule_hits.
+        local-corps.yaml: |
+          name: local/corps
+          seclang_rules:
+            - SecRequestBodyJsonDepthLimit 32
+        # Même enveloppe que crowdsecurity/crs du hub (moteur, analyse des corps) ; chemins relatifs au dossier
+        # de données. Le glob garde l'ordre des fichiers (REQUEST-9xx puis RESPONSE-9xx).
+        local-crs.yaml: |
+          name: local/crs
+          seclang_rules:
+            - SecRuleEngine On
+            - SecRequestBodyAccess On
+            - Secrule REQUEST_HEADERS:Content-Type "@rx ^application/x-www-form-urlencoded" "id:300,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=URLENCODED"
+            - Secrule REQUEST_HEADERS:Content-Type "@rx ^multipart/form-data" "id:301,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=MULTIPART"
+            - Secrule REQUEST_HEADERS:Content-Type "@rx ^application/xml" "id:302,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=XML"
+            - Secrule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:303,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=JSON"
+            - Secrule REQUEST_HEADERS:Content-Type "@rx ^text/xml" "id:304,phase:1,pass,nolog,noauditlog,ctl:requestBodyProcessor=XML"
+          seclang_files_rules:
+            - crs-local/crs-setup.conf
+            - crs-local/rules/*.conf
+      configs:
+        # CRS bloquant en bande (paranoïa 1, seuil d'anomalie 5) : un blocage renvoie 406, et le scénario
+        # crowdsecurity/appsec-native bannit l'IP au-delà de quelques blocages rapprochés. Le même CRS en paranoïa 3
+        # tourne hors bande, après la réponse : il ne bloque ni ne bannit (appsec-native ne compte que les
+        # blocages), il compte ses déclenchements par règle (cs_appsec_rule_hits) pour juger d'un durcissement.
+        # Pas de SendAlert() hors bande : l'alerte stockerait l'URL complète (jetons, liens secrets).
+        # Virtual patching et règles génériques (appsec-default) s'appliquent toujours.
+        local-crs-inband.yaml: |
+          name: local/crs-inband
+          default_remediation: ban
+          # Code d'un blocage WAF, distinct du ban LAPI (418) et du géoblocage (451) : le bouncer le renvoie tel
+          # quel. Un réglage global est écrasé par la dernière config chargée : celle-ci reste en dernier.
+          user_blocked_http_code: 406
+          inband_rules:
+            - local/crs
+          outofband_rules:
+            - local/crs-setup-pl3
+            - local/crs
+            - local/corps
+      acquisitions:
+        - source: appsec
+          listen_addr: "0.0.0.0:7422"
+          # Listener en TLS : certificats serveur montés par le chart (tls.appsec).
+          cert_file: /etc/ssl/crowdsec-appsec-server/tls.crt
+          key_file: /etc/ssl/crowdsec-appsec-server/tls.key
+          path: /
+          # Les hooks des configs s'additionnent, mais chaque réglage global (code, remédiation) est écrasé par la
+          # dernière : local/crs-inband reste en dernier, et le motif local/app-* ne doit jamais la capturer.
+          appsec_configs:
+            - crowdsecurity/appsec-default
+            - local/app-*
+            - local/crs-inband
+          labels:
+            type: appsec
+      env:
+        # Apportent appsec-default, le virtual patching (CVE connues) et le scénario appsec-native.
+        - name: COLLECTIONS
+          value: "crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules"
+        - name: TZ
+          value: ${TZ}

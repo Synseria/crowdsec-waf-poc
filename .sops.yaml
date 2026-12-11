@@ -1,0 +1,7 @@
+# Exemple : remplacer le destinataire par la clé publique age du cluster (age-keygen -pq=false ; Flux déchiffre
+# avec la partie privée, rangée dans le Secret flux-system/sops-age). Celui-ci est une clé jetable du POC, dont
+# la partie privée a été détruite : les *.enc.yaml du dépôt ne sont déchiffrables par personne.
+creation_rules:
+  - path_regex: .*\.enc\.yaml$
+    encrypted_regex: ^(data|stringData)$
+    age: age127rs5848u9995wl4ldfgev08epgn558zc38y5tjrt4smwada2dgsxmnkwx

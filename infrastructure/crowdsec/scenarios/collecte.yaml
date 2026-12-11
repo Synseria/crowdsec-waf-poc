@@ -1,0 +1,17 @@
+# Scénario CrowdSec d'un point de collecte public (collecte.${DOMAIN}), lu par l'agent dans les journaux Traefik.
+# Un client légitime envoie quelques requêtes par heure : seau de 10 qui se vide d'une requête toutes les 6 min,
+# plus de ~10 requêtes par heure depuis une IP la bannit, quel que soit le statut.
+type: leaky
+name: local/collecte-flood
+description: "Trop d'envois au point de collecte"
+filter: >-
+  evt.Meta.service == 'http' && evt.Meta.target_fqdn == 'collecte.${DOMAIN}'
+groupby: evt.Meta.source_ip
+capacity: 10
+leakspeed: 6m
+blackhole: 5m
+labels:
+  service: collecte
+  behavior: "http:spam"
+  label: "Envois massifs au point de collecte"
+  remediation: true

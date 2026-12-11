@@ -1,0 +1,9 @@
+# Bouncer et AppSec en fail-closed : un pod LAPI ou AppSec expulsé, c'est tout le trafic d'Internet refusé.
+# Traefik, la LAPI et l'AppSec passent avant les applications quand la mémoire manque.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: waf-critique
+value: 1000000
+globalDefault: false
+description: "Chaîne d'entrée HTTP (Traefik, CrowdSec LAPI et AppSec) : la couper coupe tout"

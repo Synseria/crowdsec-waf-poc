@@ -1,0 +1,8 @@
+# Exceptions WAF de l'API métier (api.${DOMAIN}) : hooks seuls, jamais de réglage global (code, remédiation).
+# Les hooks tournent aux deux passes : chaque retrait vise la passe en cours (IsInBand), sinon CrowdSec avertit.
+# Exemple 1 — ouvrir les méthodes REST : PUT, PATCH et DELETE sont refusés par défaut (911100, paranoïa 1).
+name: local/app-api
+pre_eval:
+  - filter: req.Host == "api.${DOMAIN}" && req.Method in ["PUT", "PATCH", "DELETE"]
+    apply:
+      - "IsInBand ? RemoveInBandRuleByID(911100) : RemoveOutBandRuleByID(911100)"

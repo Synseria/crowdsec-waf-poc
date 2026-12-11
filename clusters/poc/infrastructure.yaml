@@ -1,0 +1,92 @@
+# Kustomizations Flux du POC : config → crowdsec → gateway → demo. La source Git est celle du bootstrap
+# (GitRepository flux-system). cert-manager, reflector et Reloader sont des prérequis : ajouter leurs
+# Kustomizations dans les dependsOn de waf-crowdsec (docs/brancher-sur-flux.md).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: waf-config
+  namespace: flux-system
+spec:
+  interval: 1h
+  path: ./infrastructure/config
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: waf-crowdsec
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: waf-config
+  interval: 1h
+  path: ./infrastructure/crowdsec
+  prune: true
+  wait: true
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+      - kind: Secret
+        name: cluster-secret
+---
+# Traefik après CrowdSec : le certificat client du bouncer (recopié par reflector) doit exister avant que Traefik
+# le monte, et le bouncer en fail-closed refuse tout tant que l'AppSec ne répond pas.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: waf-gateway
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: waf-crowdsec
+  interval: 1h
+  path: ./infrastructure/gateway
+  prune: true
+  wait: true
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config
+      - kind: Secret
+        name: cluster-secret
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: waf-demo
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: waf-gateway
+  interval: 1h
+  path: ./apps/demo
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-config

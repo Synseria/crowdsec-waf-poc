@@ -1,0 +1,19 @@
+# Exceptions WAF du fournisseur d'identité (sso.${DOMAIN}) : hooks seuls, jamais de réglage global.
+# Les hooks tournent aux deux passes : chaque retrait vise la passe en cours (IsInBand), sinon CrowdSec avertit.
+# Exemple 2 — exception étroite : une règle, un hôte, un chemin, et si possible une source.
+name: local/app-sso
+pre_eval:
+  # Un CLI échange son code OIDC par l'URL publique depuis un pod du cluster : son redirect_uri
+  # http://localhost:8250/… passe pour une SSRF (934110). Limitée au réseau des pods (10.42.0.0/16, défaut
+  # k3s : à adapter) : req.RemoteAddr est l'IP du client vue par le bouncer, non falsifiable par un en-tête.
+  # Depuis Internet, la règle s'applique toujours.
+  - filter: >-
+      req.Host == "sso.${DOMAIN}" && req.URL.Path == "/api/oidc/token"
+      && IpInRange(req.RemoteAddr, "10.42.0.0/16")
+    apply:
+      - "IsInBand ? RemoveInBandRuleByID(934110) : RemoveOutBandRuleByID(934110)"
+  # Le portail charge un fichier nommé « …PasswordVisibility….js » : le motif « .pass » de la liste des fichiers
+  # restreints (930130) bloquerait tout visiteur sans cache. Fichiers servis par l'application elle-même.
+  - filter: req.Host == "sso.${DOMAIN}" && req.URL.Path startsWith "/static/js/"
+    apply:
+      - "IsInBand ? RemoveInBandRuleByID(930130) : RemoveOutBandRuleByID(930130)"
